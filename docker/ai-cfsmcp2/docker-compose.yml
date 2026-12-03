@@ -1,0 +1,114 @@
+services:
+  cfsmcp2:
+    build: .
+    container_name: cfsmcp2
+    ports:
+      - "8559:8559"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8559"
+      METADATA_DIR: /data/metadata
+      DUMPS_DIR: /data/dumps
+      DB_PATH: /data/cfsmcp2.sqlite3
+      ZVEC_DIR: /data/zvec
+      LM_STUDIO_URL: http://tei-proxy:8080
+      EMBEDDING_WORKERS: "1"
+      EMBEDDING_BATCH_SIZE: "4"
+      TZ: ${TZ:-UTC-3}
+      RUNTIME_MODE: auto
+      MOUNT_POINTS: dumps=/mnt/dumps
+      LMSTUDIO_ALLOW_MISSING_MODEL_LISTING: "true"
+    volumes:
+      - ./data:/data
+      - /home/nikita/1C/AI_PROJECTS/dumps:/mnt/dumps
+    depends_on:
+      - tei-proxy
+    restart: unless-stopped
+
+  tei-proxy:
+    build: .
+    container_name: tei-proxy
+    entrypoint: []
+    command:
+      - python
+      - -c
+      - |
+        import http.server, urllib.request, json, traceback
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.startswith('/v1/models'):
+                    body = json.dumps({
+                        "object": "list",
+                        "data": [{"id": "intfloat/multilingual-e5-small", "object": "model", "owned_by": "huggingface"}]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self._forward()
+
+            def do_POST(self):
+                self._forward()
+
+            def _forward(self):
+                try:
+                    length = int(self.headers.get('Content-Length', 0))
+                    data = self.rfile.read(length) if length else None
+                    if data and self.path.startswith('/v1/embeddings'):
+                        payload = json.loads(data.decode("utf-8"))
+                        inp = payload.get("input")
+                        if isinstance(inp, list):
+                            payload["input"] = [x if (isinstance(x, str) and x.strip()) else " " for x in inp]
+                        elif isinstance(inp, str) and not inp.strip():
+                            payload["input"] = " "
+                        data = json.dumps(payload).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"http://embeddings:80{self.path}",
+                        data=data,
+                        headers={"Content-Type": "application/json"},
+                        method=self.command
+                    )
+                    with urllib.request.urlopen(req, timeout=300) as resp:
+                        body = resp.read()
+                        self.send_response(resp.status)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                except Exception as e:
+                    traceback.print_exc()
+                    err = json.dumps({"error": str(e)}).encode("utf-8")
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+
+        print("Starting TEI proxy on 8080...", flush=True)
+        http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Proxy).serve_forever()
+    depends_on:
+      - embeddings
+    restart: unless-stopped
+
+  embeddings:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10
+    container_name: embeddings
+    ports:
+      - "7008:80"
+    volumes:
+      - ./tei-data:/data
+    command: [
+      "--model-id", "intfloat/multilingual-e5-small",
+      "--max-batch-tokens", "16384",
+      "--max-client-batch-size", "16",
+      "--auto-truncate"
+    ]
+    restart: unless-stopped
+
